@@ -23,11 +23,13 @@ enum {
     PERIPHERAL_STACK_WORDS = 256,
     USB_STACK_WORDS = 512,
 
-    /* Keep input and USB responsive while the display transmits a frame. */
+    /* SPI transfers yield to the simulation, periodic inputs, and USB. */
     DISPLAY_PRIORITY = tskIDLE_PRIORITY + 1U,
     PLAYER_PRIORITY = tskIDLE_PRIORITY + 2U,
+    /* Sample the controls before the next simulation step. */
     SENSOR_PRIORITY = tskIDLE_PRIORITY + 3U,
     BUTTON_PRIORITY = tskIDLE_PRIORITY + 3U,
+    /* Service pending CDC events even during a frame update. */
     USB_PRIORITY = tskIDLE_PRIORITY + 4U,
 };
 

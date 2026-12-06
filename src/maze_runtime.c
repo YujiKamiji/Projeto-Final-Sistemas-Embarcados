@@ -17,6 +17,7 @@ enum {
     COMMAND_QUEUE_LENGTH = 8,
     NEUTRAL_SAMPLES = 16,
     MAX_SAMPLE_AGE_MS = 100,
+    RESULT_DURATION_MS = 5000,
     COUNTS_PER_G = 16384,
     /* Default mounting assumes sensor X points right and Y points up on the display. */
     TILT_X_SIGN = -1,
@@ -39,7 +40,7 @@ typedef struct {
     float y_g;
 } neutral_input_t;
 
-typedef enum { RETRY, RECENTER } player_command_t;
+typedef enum { BUTTON_ONE, BUTTON_TWO } player_command_t;
 
 typedef struct {
     const maze_level_t *level;
@@ -57,7 +58,8 @@ static QueueHandle_t commands;
 static QueueHandle_t enemy_results;
 static SemaphoreHandle_t view_mutex;
 static SemaphoreHandle_t view_changed;
-static maze_view_t shared_view;
+static maze_screen_view_t shared_view = {.screen = MAZE_SCREEN_MENU};
+static TaskHandle_t player_handle;
 static enemy_job_t enemy_jobs[MAZE_MAX_ENEMIES];
 static TaskHandle_t enemy_tasks[MAZE_MAX_ENEMIES];
 
@@ -72,7 +74,7 @@ void maze_press_button(unsigned number)
     if (number != 1U && number != 2U) {
         return;
     }
-    const player_command_t command = number == 1U ? RETRY : RECENTER;
+    const player_command_t command = number == 1U ? BUTTON_ONE : BUTTON_TWO;
     xQueueSend(commands, &command, 0);
 }
 
@@ -143,17 +145,20 @@ static void play_step(maze_game_t *game, const neutral_input_t *neutral)
     maze_resolve_step(game, &before);
 }
 
-static void publish_view(const maze_view_t *view)
+static void publish_view(const maze_screen_view_t *view)
 {
     /* The renderer takes a copy while locked and transfers pixels after unlocking. */
     xSemaphoreTake(view_mutex, portMAX_DELAY);
-    const bool changed = shared_view.level != view->level ||
-                         shared_view.player.x != view->player.x || shared_view.player.y != view->player.y ||
-                         shared_view.score != view->score || shared_view.enemy_mask != view->enemy_mask ||
-                         shared_view.input_state != view->input_state || shared_view.outcome != view->outcome ||
-                         shared_view.power_seconds != view->power_seconds ||
-                         memcmp(shared_view.enemies, view->enemies, sizeof view->enemies) != 0 ||
-                         memcmp(shared_view.pickups, view->pickups, sizeof view->pickups) != 0;
+    const maze_view_t *old = &shared_view.game;
+    const maze_view_t *game = &view->game;
+    const bool changed = shared_view.screen != view->screen || shared_view.menu_selection != view->menu_selection ||
+                         old->level != game->level ||
+                         old->player.x != game->player.x || old->player.y != game->player.y ||
+                         old->score != game->score || old->enemy_mask != game->enemy_mask ||
+                         old->input_state != game->input_state || old->outcome != game->outcome ||
+                         old->power_seconds != game->power_seconds ||
+                         memcmp(old->enemies, game->enemies, sizeof game->enemies) != 0 ||
+                         memcmp(old->pickups, game->pickups, sizeof game->pickups) != 0;
     if (changed) {
         shared_view = *view;
     }
@@ -166,33 +171,68 @@ static void publish_view(const maze_view_t *view)
 static void player_task(void *argument)
 {
     (void)argument;
+    static const maze_level_t *const levels[MAZE_LEVEL_COUNT] = {&maze_level_one, &maze_level_two};
     maze_game_t game;
     neutral_input_t neutral = {0};
+    maze_input_state_t input_state = MAZE_SENSOR_WAIT;
+    maze_screen_view_t view = {.screen = MAZE_SCREEN_MENU};
+    bool result_visible = false;
+    uint32_t result_shown_ms = 0;
     TickType_t last_wake = xTaskGetTickCount();
-    maze_reset(&game, &maze_level_one);
-
     for (;;) {
         player_command_t command;
         while (xQueueReceive(commands, &command, 0) == pdPASS) {
-            if (command == RECENTER && game.outcome == MAZE_PLAYING) {
-                neutral = (neutral_input_t){0};
-                maze_stop(&game);
-            } else if (command == RETRY && game.outcome != MAZE_PLAYING) {
-                maze_reset(&game, game.level);
+            switch (view.screen) {
+            case MAZE_SCREEN_MENU:
+                if (command == BUTTON_ONE) {
+                    view.menu_selection = (view.menu_selection + 1U) % MAZE_LEVEL_COUNT;
+                } else {
+                    maze_reset(&game, levels[view.menu_selection]);
+                    neutral = (neutral_input_t){0};
+                    input_state = MAZE_SENSOR_WAIT;
+                    view.screen = MAZE_SCREEN_GAME;
+                }
+                break;
+            case MAZE_SCREEN_GAME:
+                if (command == BUTTON_ONE) {
+                    view.screen = MAZE_SCREEN_PAUSE;
+                } else {
+                    neutral = (neutral_input_t){0};
+                    maze_stop(&game);
+                }
+                break;
+            case MAZE_SCREEN_PAUSE:
+                view.screen = command == BUTTON_ONE ? MAZE_SCREEN_GAME : MAZE_SCREEN_MENU;
+                break;
+            case MAZE_SCREEN_RESULT:
+                break;
             }
         }
 
-        maze_input_state_t input_state = MAZE_CONTROL_READY;
-        if (game.outcome == MAZE_PLAYING) {
+        if (view.screen == MAZE_SCREEN_GAME) {
             input_state = update_input(&neutral);
             if (input_state == MAZE_CONTROL_READY) {
                 play_step(&game, &neutral);
+                if (game.outcome != MAZE_PLAYING) {
+                    view.screen = MAZE_SCREEN_RESULT;
+                    result_visible = false;
+                }
             } else {
                 maze_stop(&game);
             }
+        } else if (view.screen == MAZE_SCREEN_RESULT) {
+            if (!result_visible) {
+                result_visible = xTaskNotifyWait(0, 0, &result_shown_ms, 0) == pdTRUE;
+            }
+            if (result_visible && board_millis() - result_shown_ms >= RESULT_DURATION_MS) {
+                view.screen = MAZE_SCREEN_MENU;
+            }
         }
-        maze_view_t view;
-        maze_make_view(&game, input_state, &view);
+        if (view.screen == MAZE_SCREEN_MENU) {
+            view.game = (maze_view_t){0};
+        } else {
+            maze_make_view(&game, input_state, &view.game);
+        }
         publish_view(&view);
         xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(MAZE_STEP_MS));
     }
@@ -201,17 +241,21 @@ static void player_task(void *argument)
 static void display_task(void *argument)
 {
     (void)argument;
-    maze_view_t previous;
+    maze_screen_view_t previous;
     bool first_frame = true;
     st7789_init();
 
     for (;;) {
         xSemaphoreTake(view_changed, portMAX_DELAY);
         xSemaphoreTake(view_mutex, portMAX_DELAY);
-        const maze_view_t view = shared_view;
+        const maze_screen_view_t view = shared_view;
         xSemaphoreGive(view_mutex);
 
         maze_render(&view, first_frame ? NULL : &previous);
+        if (view.screen == MAZE_SCREEN_RESULT && (first_frame || previous.screen != MAZE_SCREEN_RESULT)) {
+            /* Start the result timer after the display has transferred the complete screen. */
+            xTaskNotify(player_handle, board_millis(), eSetValueWithOverwrite);
+        }
         previous = view;
         first_frame = false;
     }
@@ -222,20 +266,21 @@ bool maze_start_tasks(UBaseType_t player_priority, UBaseType_t display_priority)
     static const char *const enemy_names[MAZE_MAX_ENEMIES] = {"Enemy1", "Enemy2", "Enemy3", "Enemy4"};
     tilt_samples = xQueueCreate(1, sizeof(tilt_sample_t));
     commands = xQueueCreate(COMMAND_QUEUE_LENGTH, sizeof(player_command_t));
-    enemy_results = xQueueCreate(maze_level_one.enemy_count, sizeof(enemy_result_t));
+    enemy_results = xQueueCreate(MAZE_MAX_ENEMIES, sizeof(enemy_result_t));
     view_mutex = xSemaphoreCreateMutex();
     view_changed = xSemaphoreCreateBinary();
     if (tilt_samples == NULL || commands == NULL || enemy_results == NULL ||
         view_mutex == NULL || view_changed == NULL) {
         return false;
     }
+    xSemaphoreGive(view_changed); /* The shared snapshot starts on the menu. */
     /* Enemy moves are part of the same simulation step and share Player's priority. */
-    for (unsigned i = 0; i < maze_level_one.enemy_count; ++i) {
+    for (unsigned i = 0; i < MAZE_MAX_ENEMIES; ++i) {
         if (xTaskCreate(enemy_task, enemy_names[i], ENEMY_STACK_WORDS, &enemy_jobs[i],
                         player_priority, &enemy_tasks[i]) != pdPASS) {
             return false;
         }
     }
-    return xTaskCreate(player_task, "Player", PLAYER_STACK_WORDS, NULL, player_priority, NULL) == pdPASS &&
+    return xTaskCreate(player_task, "Player", PLAYER_STACK_WORDS, NULL, player_priority, &player_handle) == pdPASS &&
            xTaskCreate(display_task, "Display", DISPLAY_STACK_WORDS, NULL, display_priority, NULL) == pdPASS;
 }

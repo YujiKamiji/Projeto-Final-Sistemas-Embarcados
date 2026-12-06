@@ -89,6 +89,7 @@ typedef struct {
 } maze_view_t;
 
 extern const maze_level_t maze_level_one;
+extern const maze_level_t maze_level_two;
 
 bool maze_is_wall(const maze_level_t *level, unsigned column, unsigned row);
 void maze_reset(maze_game_t *game, const maze_level_t *level);
