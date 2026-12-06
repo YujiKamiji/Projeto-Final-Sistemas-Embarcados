@@ -1,12 +1,22 @@
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
+#include "board_time.h"
+#include "mpu6050.h"
 #include "stm32f4xx.h"
+#include "tusb.h"
 
 enum {
     SYSTICK_HZ = 1000,
     DISPLAY_SIZE = 240,
     COLOR_HOLD_MS = 1000,
+    ACCEL_SAMPLE_MS = 200,
+    ACCEL_COUNTS_PER_G = 16384,
+    MPU6050_EXPECTED_ID = 0x68,
     SPI1_GPIO_AF = 5,
+    USB_GPIO_AF = 10,
+    CLOCK_READY_TIMEOUT_MS = 100,
     ST7789_SLPOUT = 0x11,
     ST7789_NORON = 0x13,
     ST7789_INVON = 0x21,
@@ -25,6 +35,16 @@ void SysTick_Handler(void)
     ++ticks_ms;
 }
 
+uint32_t board_millis(void)
+{
+    return ticks_ms;
+}
+
+uint32_t tusb_time_millis_api(void)
+{
+    return board_millis();
+}
+
 static void delay_ms(uint32_t duration_ms)
 {
     const uint32_t start = ticks_ms;
@@ -34,7 +54,83 @@ static void delay_ms(uint32_t duration_ms)
     }
 }
 
-static void setup_display_pins_and_spi(void)
+static bool wait_for_clock(volatile const uint32_t *reg, uint32_t mask, uint32_t expected)
+{
+    const uint32_t start = board_millis();
+    while ((*reg & mask) != expected) {
+        if (board_millis() - start >= CLOCK_READY_TIMEOUT_MS) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool setup_usb_clock(void)
+{
+    RCC->CR |= RCC_CR_HSION;
+    if (!wait_for_clock(&RCC->CR, RCC_CR_HSIRDY, RCC_CR_HSIRDY)) {
+        return false;
+    }
+    RCC->CFGR &= ~RCC_CFGR_SW;
+    if (!wait_for_clock(&RCC->CFGR, RCC_CFGR_SWS, RCC_CFGR_SWS_HSI)) {
+        return false;
+    }
+    RCC->CFGR &= ~(RCC_CFGR_HPRE | RCC_CFGR_PPRE1 | RCC_CFGR_PPRE2);
+    RCC->CR &= ~RCC_CR_PLLON;
+    RCC->CR |= RCC_CR_HSEON;
+    if (!wait_for_clock(&RCC->CR, RCC_CR_PLLRDY, 0) ||
+        !wait_for_clock(&RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY)) {
+        return false;
+    }
+
+    /* 25 MHz / 25 * 384 = 384 MHz VCO. PLLP /6 gives 64 MHz, PLLQ /8 gives 48 MHz. */
+    RCC->PLLCFGR = (RCC->PLLCFGR & ~(RCC_PLLCFGR_PLLM | RCC_PLLCFGR_PLLN |
+                                     RCC_PLLCFGR_PLLP | RCC_PLLCFGR_PLLQ)) |
+                   RCC_PLLCFGR_PLLSRC_HSE | (25U << RCC_PLLCFGR_PLLM_Pos) |
+                   (384U << RCC_PLLCFGR_PLLN_Pos) | (2U << RCC_PLLCFGR_PLLP_Pos) |
+                   (8U << RCC_PLLCFGR_PLLQ_Pos);
+    RCC->CR |= RCC_CR_PLLON;
+    if (!wait_for_clock(&RCC->CR, RCC_CR_PLLRDY, RCC_CR_PLLRDY)) {
+        return false;
+    }
+
+    FLASH->ACR = (FLASH->ACR & ~FLASH_ACR_LATENCY) | FLASH_ACR_LATENCY_2WS |
+                 FLASH_ACR_PRFTEN | FLASH_ACR_ICEN;
+    (void)FLASH->ACR;
+    RCC->CFGR |= RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_SW_PLL;
+    if (wait_for_clock(&RCC->CFGR, RCC_CFGR_SWS, RCC_CFGR_SWS_PLL)) {
+        return true;
+    }
+    RCC->CFGR &= ~(RCC_CFGR_SW | RCC_CFGR_PPRE1);
+    return false;
+}
+
+static bool setup_usb(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+    RCC->AHB2ENR |= RCC_AHB2ENR_OTGFSEN;
+    (void)RCC->AHB1ENR;
+    (void)RCC->AHB2ENR;
+
+    /* PA11 = USB D-, PA12 = USB D+. VBUS is provided by the USB cable. */
+    GPIOA->AFR[1] = (GPIOA->AFR[1] & ~(GPIO_AFRH_AFSEL11_Msk | GPIO_AFRH_AFSEL12_Msk)) |
+                    (USB_GPIO_AF << GPIO_AFRH_AFSEL11_Pos) |
+                    (USB_GPIO_AF << GPIO_AFRH_AFSEL12_Pos);
+    GPIOA->OSPEEDR |= GPIO_OSPEEDR_OSPEED11_Msk | GPIO_OSPEEDR_OSPEED12_Msk;
+    GPIOA->MODER = (GPIOA->MODER & ~(GPIO_MODER_MODE11_Msk | GPIO_MODER_MODE12_Msk)) |
+                   GPIO_MODER_MODE11_1 | GPIO_MODER_MODE12_1;
+
+    const tusb_rhport_init_t device = {.role = TUSB_ROLE_DEVICE, .speed = TUSB_SPEED_FULL};
+    NVIC_SetPriority(OTG_FS_IRQn, 5);
+    return tusb_init(0, &device);
+}
+
+void OTG_FS_IRQHandler(void)
+{
+    tusb_int_handler(0, true);
+}
+
+static void setup_display_pins_and_spi(uint32_t baud_bits)
 {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN;
     RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
@@ -54,8 +150,8 @@ static void setup_display_pins_and_spi(void)
     GPIOA->MODER = (GPIOA->MODER & ~(GPIO_MODER_MODE5_Msk | GPIO_MODER_MODE7_Msk)) |
                    GPIO_MODER_MODE5_1 | GPIO_MODER_MODE7_1;
 
-    /* Mode 3, BR=0 (PCLK2 / 2, 8 MHz by default), software NSS. */
-    SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_CPOL | SPI_CR1_CPHA |
+    /* Mode 3, software NSS, 8 MHz SPI in either system clock configuration. */
+    SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_CPOL | SPI_CR1_CPHA | baud_bits |
                 SPI_CR1_SSM | SPI_CR1_SSI | SPI_CR1_BIDIMODE | SPI_CR1_BIDIOE;
     SPI1->CR1 |= SPI_CR1_SPE;
 }
@@ -131,25 +227,16 @@ static void display_init(void)
     display_send(ST7789_DISPON, NULL, 0);
 }
 
-static void display_fill(uint16_t color)
+static void display_start_fill(void)
 {
     const uint8_t address_range[] = {0, 0, 0, DISPLAY_SIZE - 1};
-    const uint8_t high_byte = (uint8_t)(color >> 8);
-    const uint8_t low_byte = (uint8_t)color;
-
     display_send(ST7789_CASET, address_range, sizeof address_range);
     display_send(ST7789_RASET, address_range, sizeof address_range);
     display_send(ST7789_RAMWR, NULL, 0);
     GPIOB->BSRR = GPIO_BSRR_BS0;
-
-    for (uint32_t pixel = 0; pixel < DISPLAY_SIZE * DISPLAY_SIZE; ++pixel) {
-        spi_write_byte(high_byte);
-        spi_write_byte(low_byte);
-    }
-    spi_wait_for_idle();
 }
 
-int main(void)
+static bool display_test_task(void)
 {
     static const uint16_t colors[] = {
         0xF800, /* Red */
@@ -158,16 +245,117 @@ int main(void)
         0xFFFF, /* White */
         0x0000, /* Black */
     };
+    static size_t color_index;
+    static size_t row;
+    static uint32_t last_fill_ms;
+    static bool first_fill = true;
 
+    if (row == 0U) {
+        if (!first_fill && board_millis() - last_fill_ms < COLOR_HOLD_MS) {
+            return false;
+        }
+        display_start_fill();
+        first_fill = false;
+    }
+
+    /* Send one row per call so USB and sensor servicing can run in between. */
+    const uint16_t color = colors[color_index];
+    for (size_t column = 0; column < DISPLAY_SIZE; ++column) {
+        spi_write_byte((uint8_t)(color >> 8));
+        spi_write_byte((uint8_t)color);
+    }
+    if (++row == DISPLAY_SIZE) {
+        spi_wait_for_idle();
+        row = 0;
+        last_fill_ms = board_millis();
+        color_index = (color_index + 1U) % (sizeof colors / sizeof colors[0]);
+    }
+    return true;
+}
+
+static bool serial_write(const char *text)
+{
+    const uint32_t length = (uint32_t)strlen(text);
+    if (!tud_cdc_connected() || tud_cdc_write_available() < length) {
+        return false;
+    }
+    tud_cdc_write(text, length);
+    tud_cdc_write_flush();
+    return true;
+}
+
+static long milligravity(int16_t raw)
+{
+    return (long)raw * 1000L / ACCEL_COUNTS_PER_G;
+}
+
+static void accelerometer_test_task(void)
+{
+    static uint32_t last_sample_ms;
+    static bool sensor_ready;
+    static bool header_sent;
+    const uint32_t now = board_millis();
+
+    if (!tud_cdc_connected()) {
+        header_sent = false;
+    } else if (!header_sent) {
+        header_sent = serial_write("ms,x_mg,y_mg,z_mg\r\n");
+    }
+    if (now - last_sample_ms < ACCEL_SAMPLE_MS) {
+        return;
+    }
+    last_sample_ms = now;
+
+    if (!sensor_ready) {
+        uint8_t id;
+        if (!mpu6050_read_id(&id)) {
+            serial_write("# MPU6050: sem resposta I2C em 0x68\r\n");
+        } else if (id != MPU6050_EXPECTED_ID) {
+            char message[48];
+            snprintf(message, sizeof message, "# MPU6050: WHO_AM_I inesperado: 0x%02X\r\n", (unsigned)id);
+            serial_write(message);
+        } else {
+            sensor_ready = mpu6050_start();
+            if (!sensor_ready) {
+                serial_write("# MPU6050: falha ao configurar\r\n");
+            }
+        }
+        return;
+    }
+
+    acceleration_raw_t sample;
+    if (!mpu6050_read_acceleration(&sample)) {
+        sensor_ready = false;
+        serial_write("# MPU6050: falha na leitura\r\n");
+        return;
+    }
+
+    char line[48];
+    snprintf(line, sizeof line, "%lu,%ld,%ld,%ld\r\n", (unsigned long)now,
+             milligravity(sample.x), milligravity(sample.y), milligravity(sample.z));
+    serial_write(line);
+}
+
+int main(void)
+{
     SystemCoreClockUpdate();
     SysTick_Config(SystemCoreClock / SYSTICK_HZ);
-    setup_display_pins_and_spi();
+    const bool pll_ready = setup_usb_clock();
+    SystemCoreClockUpdate();
+    SysTick_Config(SystemCoreClock / SYSTICK_HZ);
+
+    setup_display_pins_and_spi(pll_ready ? SPI_CR1_BR_1 : 0U);
     display_init();
+    mpu6050_setup_bus(pll_ready ? SystemCoreClock / 2U : SystemCoreClock);
+    const bool usb_ready = pll_ready && setup_usb();
 
     for (;;) {
-        for (size_t i = 0; i < sizeof colors / sizeof colors[0]; ++i) {
-            display_fill(colors[i]);
-            delay_ms(COLOR_HOLD_MS);
+        if (usb_ready) {
+            tud_task();
+            accelerometer_test_task();
+        }
+        if (!display_test_task()) {
+            __WFI();
         }
     }
 }
