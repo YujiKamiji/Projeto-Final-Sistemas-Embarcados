@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "board_time.h"
+#include "buttons.h"
 #include "mpu6050.h"
 #include "stm32f4xx.h"
 #include "tusb.h"
@@ -284,6 +285,20 @@ static bool serial_write(const char *text)
     return true;
 }
 
+static void log_button_events(button_events_t events, uint32_t now_ms)
+{
+    for (unsigned i = 0; i < BUTTON_COUNT; ++i) {
+        const unsigned bit = 1U << i;
+        if (((events.pressed | events.released) & bit) != 0U) {
+            const char *action = (events.pressed & bit) != 0U ? "pressionado" : "solto";
+            char line[48];
+            snprintf(line, sizeof line, "# %lu ms, botao %u %s\r\n",
+                     (unsigned long)now_ms, i + 1U, action);
+            serial_write(line);
+        }
+    }
+}
+
 static long milligravity(int16_t raw)
 {
     return (long)raw * 1000L / ACCEL_COUNTS_PER_G;
@@ -347,11 +362,15 @@ int main(void)
     setup_display_pins_and_spi(pll_ready ? SPI_CR1_BR_1 : 0U);
     display_init();
     mpu6050_setup_bus(pll_ready ? SystemCoreClock / 2U : SystemCoreClock);
+    buttons_init();
     const bool usb_ready = pll_ready && setup_usb();
 
     for (;;) {
+        const uint32_t now_ms = board_millis();
+        const button_events_t button_events = buttons_poll(now_ms);
         if (usb_ready) {
             tud_task();
+            log_button_events(button_events, now_ms);
             accelerometer_test_task();
         }
         if (!display_test_task()) {
