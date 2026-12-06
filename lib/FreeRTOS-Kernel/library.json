@@ -1,0 +1,24 @@
+{
+    "name": "FreeRTOS-Kernel",
+    "version": "11.3.3",
+    "description": "FreeRTOS kernel for the STM32F411 Cortex-M4F",
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/FreeRTOS/FreeRTOS-Kernel.git"
+    },
+    "build": {
+        "includeDir": "include",
+        "srcDir": ".",
+        "srcFilter": [
+            "+<event_groups.c>",
+            "+<list.c>",
+            "+<queue.c>",
+            "+<stream_buffer.c>",
+            "+<tasks.c>",
+            "+<timers.c>",
+            "+<portable/GCC/ARM_CM4F/port.c>",
+            "+<portable/MemMang/heap_4.c>"
+        ]
+    }
+}

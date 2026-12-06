@@ -54,7 +54,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t language)
         break;
     case USB_VENDOR_STRING:
     case USB_PRODUCT_STRING: {
-        const char *text = index == USB_VENDOR_STRING ? "ELEW32" : "Blackpill MPU6050";
+        const char *text = index == USB_VENDOR_STRING ? "ELEW32" : "Blackpill FreeRTOS";
         while (*text != '\0') {
             descriptor[++length] = (uint8_t)*text++;
         }
