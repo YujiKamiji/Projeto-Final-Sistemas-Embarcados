@@ -31,6 +31,18 @@ uint32_t board_millis(void)
     return TIM2->CNT;
 }
 
+uint32_t board_pclk1_hz(void)
+{
+    const uint32_t prescaler = (RCC->CFGR & RCC_CFGR_PPRE1_Msk) >> RCC_CFGR_PPRE1_Pos;
+    return SystemCoreClock >> APBPrescTable[prescaler];
+}
+
+uint32_t board_pclk2_hz(void)
+{
+    const uint32_t prescaler = (RCC->CFGR & RCC_CFGR_PPRE2_Msk) >> RCC_CFGR_PPRE2_Pos;
+    return SystemCoreClock >> APBPrescTable[prescaler];
+}
+
 static bool wait_for_clock(volatile const uint32_t *reg, uint32_t mask, uint32_t expected)
 {
     const uint32_t start = board_millis();
