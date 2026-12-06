@@ -314,8 +314,6 @@ void maze_make_view(const maze_game_t *game, maze_input_state_t input_state, maz
         .level = game->level,
         .player = sprite_position(positions.player),
         .score = game->score,
-        .enemies_alive = game->enemies_alive,
-        .potions = game->potions,
         .power_seconds = (game->power_ms + 999U) / 1000U,
         .input_state = input_state,
         .outcome = game->outcome,

@@ -83,8 +83,6 @@ typedef struct {
     maze_sprite_position_t enemies[MAZE_MAX_ENEMIES];
     uint16_t score;
     uint8_t enemy_mask;
-    uint8_t enemies_alive;
-    uint8_t potions;
     uint8_t power_seconds;
     maze_input_state_t input_state;
     maze_outcome_t outcome;

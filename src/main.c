@@ -12,7 +12,6 @@
 #include "tusb.h"
 
 enum {
-    LED_PERIOD_MS = 500,
     BUTTON_POLL_MS = 5,
     ACCEL_SAMPLE_MS = 20,
     ACCEL_LOG_MS = 200,
@@ -61,19 +60,6 @@ static void publish_event(const console_event_t *event)
     /* Diagnostic output may drop under backpressure; sampling stays periodic. */
     if (console_events != NULL) {
         xQueueSend(console_events, event, 0);
-    }
-}
-
-static void status_led_task(void *argument)
-{
-    (void)argument;
-    TickType_t last_wake = xTaskGetTickCount();
-    bool led_on = false;
-
-    for (;;) {
-        led_on = !led_on;
-        board_set_status_led(led_on);
-        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(LED_PERIOD_MS));
     }
 }
 
@@ -248,8 +234,6 @@ int main(void)
     buttons_init();
 
     if (!maze_start_tasks(PLAYER_PRIORITY, DISPLAY_PRIORITY) ||
-        xTaskCreate(status_led_task, "StatusLED", configMINIMAL_STACK_SIZE, NULL,
-                    DISPLAY_PRIORITY, NULL) != pdPASS ||
         xTaskCreate(accelerometer_task, "MPU6050", PERIPHERAL_STACK_WORDS, NULL,
                     SENSOR_PRIORITY, NULL) != pdPASS ||
         xTaskCreate(buttons_task, "Buttons", configMINIMAL_STACK_SIZE, NULL,

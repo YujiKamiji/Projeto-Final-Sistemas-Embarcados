@@ -47,12 +47,12 @@ static void draw_glyph(unsigned x, char character, uint16_t color)
         ['N' - 'A'] = GLYPH(5, 7, 7, 7, 5),
         ['O' - 'A'] = GLYPH(7, 5, 5, 5, 7),
         ['P' - 'A'] = GLYPH(6, 5, 6, 4, 4),
+        ['Q' - 'A'] = GLYPH(7, 5, 5, 7, 1),
         ['R' - 'A'] = GLYPH(6, 5, 6, 5, 5),
         ['S' - 'A'] = GLYPH(7, 4, 7, 1, 7),
         ['T' - 'A'] = GLYPH(7, 2, 2, 2, 2),
         ['U' - 'A'] = GLYPH(5, 5, 5, 5, 7),
         ['V' - 'A'] = GLYPH(5, 5, 5, 5, 2),
-        ['Z' - 'A'] = GLYPH(7, 1, 2, 4, 7),
     };
     uint16_t pattern = 0;
     if (character >= '0' && character <= '9') {
@@ -99,8 +99,6 @@ static void draw_hud(const maze_view_t *view)
     }
     draw_text(4, "PONTOS", HUD_TEXT);
     draw_number(60, 5, view->score);
-    draw_text(108, "INIM", HUD_TEXT);
-    draw_number(148, 1, view->enemies_alive);
 
     if (view->outcome == MAZE_WON) {
         draw_text(164, "VENCEU", HUD_STATUS);
@@ -111,12 +109,9 @@ static void draw_hud(const maze_view_t *view)
     } else if (view->input_state == MAZE_CALIBRATING) {
         draw_text(160, "CALIBRANDO", HUD_STATUS);
     } else if (view->power_seconds != 0U) {
-        draw_text(164, "AZUL", HUD_STATUS);
-        draw_number(204, 2, view->power_seconds);
-        draw_text(220, "S", HUD_STATUS);
-    } else {
-        draw_text(164, "POCAO", HUD_TEXT);
-        draw_number(212, 2, view->potions);
+        draw_text(156, "ATAQUE", HUD_STATUS);
+        draw_number(212, 2, view->power_seconds);
+        draw_text(228, "S", HUD_STATUS);
     }
     st7789_draw_pixels(0, 0, ST7789_WIDTH, MAZE_HUD_HEIGHT, hud_pixels);
 }
@@ -205,8 +200,7 @@ void maze_render(const maze_view_t *view, const maze_view_t *previous)
     if (previous != NULL && view->level != previous->level) {
         previous = NULL;
     }
-    if (previous == NULL || view->score != previous->score || view->enemies_alive != previous->enemies_alive ||
-        view->potions != previous->potions || view->power_seconds != previous->power_seconds ||
+    if (previous == NULL || view->score != previous->score || view->power_seconds != previous->power_seconds ||
         view->input_state != previous->input_state || view->outcome != previous->outcome) {
         draw_hud(view);
     }
