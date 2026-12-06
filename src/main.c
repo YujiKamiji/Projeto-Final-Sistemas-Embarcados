@@ -6,15 +6,17 @@
 
 #include "board.h"
 #include "buttons.h"
+#include "maze_runtime.h"
 #include "mpu6050.h"
 #include "st7789.h"
 #include "tusb.h"
 
 enum {
     LED_PERIOD_MS = 500,
-    DISPLAY_HOLD_MS = 1000,
     BUTTON_POLL_MS = 5,
-    ACCEL_SAMPLE_MS = 200,
+    ACCEL_SAMPLE_MS = 20,
+    ACCEL_LOG_MS = 200,
+    ACCEL_RETRY_MS = 200,
     ACCEL_COUNTS_PER_G = 16384,
     MPU6050_EXPECTED_ID = 0x68,
     USB_EVENT_WAIT_MS = 10,
@@ -24,7 +26,8 @@ enum {
 
     /* Keep input and USB responsive while the display transmits a frame. */
     DISPLAY_PRIORITY = tskIDLE_PRIORITY + 1U,
-    SENSOR_PRIORITY = tskIDLE_PRIORITY + 2U,
+    PLAYER_PRIORITY = tskIDLE_PRIORITY + 2U,
+    SENSOR_PRIORITY = tskIDLE_PRIORITY + 3U,
     BUTTON_PRIORITY = tskIDLE_PRIORITY + 3U,
     USB_PRIORITY = tskIDLE_PRIORITY + 4U,
 };
@@ -74,20 +77,6 @@ static void status_led_task(void *argument)
     }
 }
 
-static void display_task(void *argument)
-{
-    (void)argument;
-    static const uint16_t colors[] = {0xF800, 0x07E0, 0x001F, 0xFFFF, 0x0000};
-
-    st7789_init();
-    for (;;) {
-        for (size_t i = 0; i < sizeof colors / sizeof colors[0]; ++i) {
-            st7789_fill(colors[i]);
-            vTaskDelay(pdMS_TO_TICKS(DISPLAY_HOLD_MS));
-        }
-    }
-}
-
 static bool start_accelerometer(void)
 {
     uint8_t id;
@@ -112,13 +101,15 @@ static void accelerometer_task(void *argument)
 {
     (void)argument;
     bool ready = false;
+    uint32_t last_log_ms = 0;
+    vTaskDelay(pdMS_TO_TICKS(ACCEL_RETRY_MS));
     TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
-        /* The first period also lets the sensor finish power-on initialization. */
-        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(ACCEL_SAMPLE_MS));
         if (!ready) {
             ready = start_accelerometer();
+            vTaskDelay(pdMS_TO_TICKS(ACCEL_RETRY_MS));
+            last_wake = xTaskGetTickCount();
             continue;
         }
 
@@ -126,8 +117,15 @@ static void accelerometer_task(void *argument)
         if (!mpu6050_read_acceleration(&event.data.acceleration)) {
             ready = false;
             event.type = CONSOLE_SENSOR_READ_FAILED;
+            publish_event(&event);
+        } else {
+            maze_submit_acceleration(&event.data.acceleration, event.time_ms);
+            if (event.time_ms - last_log_ms >= ACCEL_LOG_MS) {
+                last_log_ms = event.time_ms;
+                publish_event(&event);
+            }
         }
-        publish_event(&event);
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(ACCEL_SAMPLE_MS));
     }
 }
 
@@ -142,10 +140,14 @@ static void buttons_task(void *argument)
         for (unsigned i = 0; i < BUTTON_COUNT; ++i) {
             const unsigned bit = 1U << i;
             if (((edges.pressed | edges.released) & bit) != 0U) {
+                const bool pressed = (edges.pressed & bit) != 0U;
+                if (pressed) {
+                    maze_press_button(i + 1U);
+                }
                 const console_event_t event = {
                     .type = CONSOLE_BUTTON_EDGE,
                     .time_ms = now_ms,
-                    .data.button = {.number = (uint8_t)(i + 1U), .pressed = (edges.pressed & bit) != 0U},
+                    .data.button = {.number = (uint8_t)(i + 1U), .pressed = pressed},
                 };
                 publish_event(&event);
             }
@@ -245,9 +247,8 @@ int main(void)
     mpu6050_setup_bus(board_pclk1_hz());
     buttons_init();
 
-    if (xTaskCreate(status_led_task, "StatusLED", configMINIMAL_STACK_SIZE, NULL,
-                    DISPLAY_PRIORITY, NULL) != pdPASS ||
-        xTaskCreate(display_task, "Display", PERIPHERAL_STACK_WORDS, NULL,
+    if (!maze_start_tasks(PLAYER_PRIORITY, DISPLAY_PRIORITY) ||
+        xTaskCreate(status_led_task, "StatusLED", configMINIMAL_STACK_SIZE, NULL,
                     DISPLAY_PRIORITY, NULL) != pdPASS ||
         xTaskCreate(accelerometer_task, "MPU6050", PERIPHERAL_STACK_WORDS, NULL,
                     SENSOR_PRIORITY, NULL) != pdPASS ||

@@ -7,7 +7,6 @@
 #include "stm32f4xx.h"
 
 enum {
-    DISPLAY_SIZE = 240,
     SPI1_GPIO_AF = 5,
     SPI_MAX_HZ = 8000000,
     ST7789_SLPOUT = 0x11,
@@ -123,19 +122,26 @@ void st7789_init(void)
     display_send(ST7789_DISPON, NULL, 0);
 }
 
-void st7789_fill(uint16_t rgb565)
+void st7789_draw_pixels(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint16_t *pixels)
 {
-    const uint8_t address_range[] = {0, 0, 0, DISPLAY_SIZE - 1};
-    display_send(ST7789_CASET, address_range, sizeof address_range);
-    display_send(ST7789_RASET, address_range, sizeof address_range);
+    if (pixels == NULL || width == 0U || height == 0U ||
+        x + width > ST7789_WIDTH || y + height > ST7789_HEIGHT) {
+        return;
+    }
+
+    /* On this 240x240 panel every address fits in the low byte. */
+    const uint8_t columns[] = {0, (uint8_t)x, 0, (uint8_t)(x + width - 1U)};
+    const uint8_t rows[] = {0, (uint8_t)y, 0, (uint8_t)(y + height - 1U)};
+    display_send(ST7789_CASET, columns, sizeof columns);
+    display_send(ST7789_RASET, rows, sizeof rows);
     display_send(ST7789_RAMWR, NULL, 0);
     GPIOB->BSRR = GPIO_BSRR_BS0;
 
-    const uint8_t high_byte = (uint8_t)(rgb565 >> 8);
-    const uint8_t low_byte = (uint8_t)rgb565;
-    for (uint32_t pixel = 0; pixel < DISPLAY_SIZE * DISPLAY_SIZE; ++pixel) {
-        spi_write_byte(high_byte);
-        spi_write_byte(low_byte);
+    const size_t count = (size_t)width * height;
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t color = pixels[i];
+        spi_write_byte((uint8_t)(color >> 8));
+        spi_write_byte((uint8_t)color);
     }
     spi_wait_for_idle();
 }
